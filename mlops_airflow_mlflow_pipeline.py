@@ -5,426 +5,320 @@ import joblib
 import mlflow
 import mlflow.sklearn
 import pandas as pd
+
 from airflow import DAG
 from airflow.exceptions import AirflowException
-from airflow.operators.python import BranchPythonOperator, PythonOperator
+from airflow.operators.python import PythonOperator, BranchPythonOperator
+
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score
+from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score
 from sklearn.model_selection import train_test_split
 
 
-airflowHome = os.environ.get("AIRFLOW_HOME", os.path.expanduser("~/airflow"))
-projectHome = os.path.expanduser("~/mlops_assignment")
-dataHome = os.path.join(projectHome, "data")
-artifactHome = os.path.join(projectHome, "artifacts")
-os.makedirs(dataHome, exist_ok=True)
-os.makedirs(artifactHome, exist_ok=True)
+# -------------------------
+# Project Paths
+# -------------------------
 
-inputCsvPath = os.path.join(dataHome, "titanic.csv")
-mlflowTrackingUri = "http://localhost:5000"
-experimentName = "Titanic_Survival_Pipeline"
-registeredModelName = "TitanicSurvivalModel"
+BASE_DIR = os.path.expanduser("~/mlops_assignment")
+DATA_DIR = os.path.join(BASE_DIR, "data")
+ARTIFACT_DIR = os.path.join(BASE_DIR, "artifacts")
+
+os.makedirs(DATA_DIR, exist_ok=True)
+os.makedirs(ARTIFACT_DIR, exist_ok=True)
+
+DATA_FILE = os.path.join(DATA_DIR, "titanic.csv")
+
+MLFLOW_URI = "http://localhost:5000"
+EXPERIMENT = "Titanic_Pipeline"
+MODEL_NAME = "TitanicSurvivalModel"
 
 
-defaultArgs = {
-    "owner": "rafay",
-    "depends_on_past": False,
-    "email_on_failure": False,
-    "email_on_retry": False,
+# -------------------------
+# Airflow Default Settings
+# -------------------------
+
+default_args = {
+    "owner": "abdulrehman",
     "retries": 1,
     "retry_delay": timedelta(minutes=1),
+    "email_on_failure": False,
+    "email_on_retry": False,
 }
 
 
-def ingestData(**context):
-    # Being validating the dataset file path.
-    if not os.path.exists(inputCsvPath):
-        raise AirflowException(
-            f"Titanic dataset not being found at: {inputCsvPath}\n"
-            f"Please placing your CSV file there and naming it titanic.csv"
-        )
+# -------------------------
+# Task 1 : Load Dataset
+# -------------------------
 
-    dataFrame = pd.read_csv(inputCsvPath)
+def load_dataset(**context):
 
-    # Being printing dataset shape.
-    print(f"Dataset shape: {dataFrame.shape}")
+    if not os.path.exists(DATA_FILE):
+        raise AirflowException(f"Dataset not found at {DATA_FILE}")
 
-    # Being logging missing values count.
-    missingCounts = dataFrame.isnull().sum()
-    print("Missing values count per column:")
-    print(missingCounts)
+    df = pd.read_csv(DATA_FILE)
 
-    context["ti"].xcom_push(key="datasetPath", value=inputCsvPath)
-    context["ti"].xcom_push(key="rowCount", value=int(dataFrame.shape[0]))
-    context["ti"].xcom_push(key="columnCount", value=int(dataFrame.shape[1]))
+    print("Dataset Shape:", df.shape)
+    print("Missing Values:\n", df.isnull().sum())
 
-    return inputCsvPath
-
-
-def validateData(**context):
     ti = context["ti"]
-    dagRun = context.get("dag_run")
-    runConfig = dagRun.conf if dagRun and dagRun.conf else {}
+    ti.xcom_push(key="dataset_path", value=DATA_FILE)
 
-    datasetPath = ti.xcom_pull(task_ids="dataIngestion", key="datasetPath")
-    dataFrame = pd.read_csv(datasetPath)
-
-    ageMissingPct = float(dataFrame["Age"].isnull().mean() * 100)
-    embarkedMissingPct = float(dataFrame["Embarked"].isnull().mean() * 100)
-
-    # Being printing validation statistics.
-    print(f"Age missing percentage: {ageMissingPct:.2f}%")
-    print(f"Embarked missing percentage: {embarkedMissingPct:.2f}%")
-
-    # Being failing if business thresholds are being exceeded.
-    if ageMissingPct > 30 or embarkedMissingPct > 30:
-        raise AirflowException(
-            f"Validation failed because missing values are being too high. "
-            f"Age={ageMissingPct:.2f}%, Embarked={embarkedMissingPct:.2f}%"
-        )
-
-    enableRetryDemo = runConfig.get("enableRetryDemo", True)
-
-    # Being intentionally failing the first try to demonstrate retries.
-    if enableRetryDemo and ti.try_number == 1:
-        raise AirflowException(
-            "Intentional first-attempt validation failure is being triggered for retry demonstration."
-        )
-
-    ti.xcom_push(key="ageMissingPct", value=ageMissingPct)
-    ti.xcom_push(key="embarkedMissingPct", value=embarkedMissingPct)
-
-    return "Validation completed successfully."
+    return DATA_FILE
 
 
-def handleMissingValues(**context):
+# -------------------------
+# Task 2 : Data Validation
+# -------------------------
+
+def check_dataset(**context):
+
     ti = context["ti"]
-    datasetPath = ti.xcom_pull(task_ids="dataIngestion", key="datasetPath")
-    dataFrame = pd.read_csv(datasetPath)
+    path = ti.xcom_pull(task_ids="data_ingestion", key="dataset_path")
 
-    # Being imputing missing Age values with median.
-    dataFrame["Age"] = dataFrame["Age"].fillna(dataFrame["Age"].median())
+    df = pd.read_csv(path)
 
-    # Being imputing missing Embarked values with mode.
-    if dataFrame["Embarked"].mode().empty:
-        dataFrame["Embarked"] = dataFrame["Embarked"].fillna("S")
-    else:
-        dataFrame["Embarked"] = dataFrame["Embarked"].fillna(dataFrame["Embarked"].mode()[0])
+    age_missing = df["Age"].isnull().mean() * 100
+    embark_missing = df["Embarked"].isnull().mean() * 100
 
-    cleanedPath = os.path.join(dataHome, "titanic_missingHandled.csv")
-    dataFrame.to_csv(cleanedPath, index=False)
+    print(f"Age Missing %: {age_missing:.2f}")
+    print(f"Embarked Missing %: {embark_missing:.2f}")
 
-    ti.xcom_push(key="missingHandledPath", value=cleanedPath)
-    print(f"Missing-value handled file saved at: {cleanedPath}")
+    if age_missing > 30 or embark_missing > 30:
+        raise AirflowException("Too many missing values detected")
 
-    return cleanedPath
+    if ti.try_number == 1:
+        raise AirflowException("Intentional retry demonstration")
+
+    return "Validation successful"
 
 
-def engineerFeatures(**context):
+# -------------------------
+# Task 3 : Handle Missing Values
+# -------------------------
+
+def clean_missing_values(**context):
+
     ti = context["ti"]
-    datasetPath = ti.xcom_pull(task_ids="dataIngestion", key="datasetPath")
-    dataFrame = pd.read_csv(datasetPath)
+    dataset_path = ti.xcom_pull(task_ids="data_ingestion", key="dataset_path")
 
-    # Being creating FamilySize and IsAlone features.
-    dataFrame["FamilySize"] = dataFrame["SibSp"] + dataFrame["Parch"] + 1
-    dataFrame["IsAlone"] = (dataFrame["FamilySize"] == 1).astype(int)
+    df = pd.read_csv(dataset_path)
 
-    featurePath = os.path.join(dataHome, "titanic_featureEngineered.csv")
-    dataFrame[["PassengerId", "FamilySize", "IsAlone"]].to_csv(featurePath, index=False)
+    df["Age"].fillna(df["Age"].median(), inplace=True)
+    df["Embarked"].fillna(df["Embarked"].mode()[0], inplace=True)
 
-    ti.xcom_push(key="featurePath", value=featurePath)
-    print(f"Feature-engineered file saved at: {featurePath}")
+    output = os.path.join(DATA_DIR, "cleaned_titanic.csv")
+    df.to_csv(output, index=False)
 
-    return featurePath
+    ti.xcom_push(key="clean_path", value=output)
+
+    return output
 
 
-def encodeData(**context):
+# -------------------------
+# Task 4 : Feature Engineering
+# -------------------------
+
+def create_features(**context):
+
+    ti = context["ti"]
+    dataset_path = ti.xcom_pull(task_ids="data_ingestion", key="dataset_path")
+
+    df = pd.read_csv(dataset_path)
+
+    df["FamilySize"] = df["SibSp"] + df["Parch"] + 1
+    df["IsAlone"] = (df["FamilySize"] == 1).astype(int)
+
+    feature_file = os.path.join(DATA_DIR, "engineered_features.csv")
+    df[["PassengerId", "FamilySize", "IsAlone"]].to_csv(feature_file, index=False)
+
+    ti.xcom_push(key="feature_path", value=feature_file)
+
+    return feature_file
+
+
+# -------------------------
+# Task 5 : Encode Data
+# -------------------------
+
+def encode_features(**context):
+
     ti = context["ti"]
 
-    missingHandledPath = ti.xcom_pull(task_ids="handleMissingValues", key="missingHandledPath")
-    featurePath = ti.xcom_pull(task_ids="featureEngineering", key="featurePath")
+    clean_path = ti.xcom_pull(task_ids="missing_value_handler", key="clean_path")
+    feature_path = ti.xcom_pull(task_ids="feature_engineering", key="feature_path")
 
-    missingHandledFrame = pd.read_csv(missingHandledPath)
-    featureFrame = pd.read_csv(featurePath)
+    df = pd.read_csv(clean_path)
+    features = pd.read_csv(feature_path)
 
-    # Being merging parallel task outputs on PassengerId.
-    dataFrame = missingHandledFrame.merge(featureFrame, on="PassengerId", how="left")
+    df = df.merge(features, on="PassengerId", how="left")
 
-    # Being encoding categorical variables.
-    dataFrame["Sex"] = dataFrame["Sex"].map({"male": 0, "female": 1})
-    dataFrame["Embarked"] = dataFrame["Embarked"].map({"S": 0, "C": 1, "Q": 2})
+    df["Sex"] = df["Sex"].map({"male": 0, "female": 1}).fillna(0)
+    df["Embarked"] = df["Embarked"].map({"S": 0, "C": 1, "Q": 2}).fillna(0)
 
-    # Being filling any rare mapping gaps defensively.
-    dataFrame["Sex"] = dataFrame["Sex"].fillna(0).astype(int)
-    dataFrame["Embarked"] = dataFrame["Embarked"].fillna(0).astype(int)
+    drop_cols = ["Name", "Ticket", "Cabin"]
+    df.drop(columns=[c for c in drop_cols if c in df.columns], inplace=True)
 
-    # Being dropping irrelevant columns.
-    dropColumns = ["Name", "Ticket", "Cabin"]
-    existingDropColumns = [columnName for columnName in dropColumns if columnName in dataFrame.columns]
-    dataFrame = dataFrame.drop(columns=existingDropColumns)
+    encoded_path = os.path.join(DATA_DIR, "encoded_data.csv")
+    df.to_csv(encoded_path, index=False)
 
-    encodedPath = os.path.join(dataHome, "titanic_encoded.csv")
-    dataFrame.to_csv(encodedPath, index=False)
+    ti.xcom_push(key="encoded_path", value=encoded_path)
 
-    ti.xcom_push(key="encodedPath", value=encodedPath)
-    print(f"Encoded dataset saved at: {encodedPath}")
-
-    return encodedPath
+    return encoded_path
 
 
-def trainModel(**context):
+# -------------------------
+# Task 6 : Model Training
+# -------------------------
+
+def train_model(**context):
+
     ti = context["ti"]
-    dagRun = context.get("dag_run")
-    runConfig = dagRun.conf if dagRun and dagRun.conf else {}
+    encoded_path = ti.xcom_pull(task_ids="data_encoding", key="encoded_path")
 
-    encodedPath = ti.xcom_pull(task_ids="dataEncoding", key="encodedPath")
-    dataFrame = pd.read_csv(encodedPath)
+    df = pd.read_csv(encoded_path)
 
-    # Being preparing model inputs.
-    targetColumn = "Survived"
-    featureColumns = [columnName for columnName in dataFrame.columns if columnName != targetColumn]
-    xData = dataFrame[featureColumns]
-    yData = dataFrame[targetColumn]
+    X = df.drop("Survived", axis=1)
+    y = df["Survived"]
 
-    testSize = float(runConfig.get("testSize", 0.2))
-    randomState = int(runConfig.get("randomState", 42))
-    modelType = str(runConfig.get("modelType", "logistic_regression")).lower()
-    nEstimators = int(runConfig.get("nEstimators", 50))
-    maxDepth = runConfig.get("maxDepth", 4)
-    maxDepth = int(maxDepth) if maxDepth is not None else None
-
-    xTrain, xTest, yTrain, yTest = train_test_split(
-        xData,
-        yData,
-        test_size=testSize,
-        random_state=randomState,
-        stratify=yData,
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.2, random_state=42, stratify=y
     )
 
-    # Being selecting model based on DAG run configuration.
-    if modelType == "logistic_regression":
-        model = LogisticRegression(max_iter=1000, random_state=randomState)
-        parameterDict = {
-            "modelType": modelType,
-            "maxIter": 1000,
-            "randomState": randomState,
-            "testSize": testSize,
-        }
-    else:
-        model = RandomForestClassifier(
-            n_estimators=nEstimators,
-            max_depth=maxDepth,
-            random_state=randomState,
-        )
-        parameterDict = {
-            "modelType": "random_forest",
-            "nEstimators": nEstimators,
-            "maxDepth": maxDepth,
-            "randomState": randomState,
-            "testSize": testSize,
-        }
+    model = RandomForestClassifier(n_estimators=100, max_depth=5, random_state=42)
 
-    mlflow.set_tracking_uri(mlflowTrackingUri)
-    mlflow.set_experiment(experimentName)
+    mlflow.set_tracking_uri(MLFLOW_URI)
+    mlflow.set_experiment(EXPERIMENT)
 
-    with mlflow.start_run(run_name=f"{parameterDict['modelType']}_{datetime.now().strftime('%Y%m%d_%H%M%S')}") as run:
-        runId = run.info.run_id
+    with mlflow.start_run():
 
-        # Being training the model.
-        model.fit(xTrain, yTrain)
+        model.fit(X_train, y_train)
 
-        # Being logging parameters and metadata to MLflow.
-        mlflow.log_params(parameterDict)
-        mlflow.log_param("datasetRows", int(dataFrame.shape[0]))
-        mlflow.log_param("datasetColumns", int(dataFrame.shape[1]))
-        mlflow.log_param("featureCount", int(len(featureColumns)))
+        preds = model.predict(X_test)
 
-        # Being saving split artifacts for downstream evaluation.
-        xTestPath = os.path.join(artifactHome, f"xTest_{runId}.csv")
-        yTestPath = os.path.join(artifactHome, f"yTest_{runId}.csv")
-        modelPath = os.path.join(artifactHome, f"model_{runId}.joblib")
+        acc = accuracy_score(y_test, preds)
+        prec = precision_score(y_test, preds)
+        rec = recall_score(y_test, preds)
+        f1 = f1_score(y_test, preds)
 
-        xTest.to_csv(xTestPath, index=False)
-        pd.DataFrame({"Survived": yTest}).to_csv(yTestPath, index=False)
-        joblib.dump(model, modelPath)
+        mlflow.log_metric("accuracy", acc)
+        mlflow.log_metric("precision", prec)
+        mlflow.log_metric("recall", rec)
+        mlflow.log_metric("f1_score", f1)
 
-        mlflow.log_artifact(xTestPath, artifact_path="evaluationData")
-        mlflow.log_artifact(yTestPath, artifact_path="evaluationData")
-        mlflow.log_artifact(modelPath, artifact_path="serializedModel")
+        model_path = os.path.join(ARTIFACT_DIR, "model.joblib")
+        joblib.dump(model, model_path)
 
-        # Being logging the model artifact to MLflow.
-        mlflow.sklearn.log_model(model, artifact_path="model")
+        mlflow.sklearn.log_model(model, "model")
 
-        ti.xcom_push(key="runId", value=runId)
-        ti.xcom_push(key="modelPath", value=modelPath)
-        ti.xcom_push(key="xTestPath", value=xTestPath)
-        ti.xcom_push(key="yTestPath", value=yTestPath)
-        ti.xcom_push(key="modelType", value=parameterDict["modelType"])
+        ti.xcom_push(key="accuracy", value=acc)
+        ti.xcom_push(key="model_path", value=model_path)
 
-        print(f"Training completed. Run ID: {runId}")
-        print(f"Model artifact path: {modelPath}")
-
-    return "Model training completed."
+        return acc
 
 
-def evaluateModel(**context):
+# -------------------------
+# Task 7 : Evaluate Branch
+# -------------------------
+
+def choose_branch(**context):
+
     ti = context["ti"]
-    runId = ti.xcom_pull(task_ids="modelTraining", key="runId")
-    modelPath = ti.xcom_pull(task_ids="modelTraining", key="modelPath")
-    xTestPath = ti.xcom_pull(task_ids="modelTraining", key="xTestPath")
-    yTestPath = ti.xcom_pull(task_ids="modelTraining", key="yTestPath")
+    accuracy = ti.xcom_pull(task_ids="model_training", key="accuracy")
 
-    model = joblib.load(modelPath)
-    xTest = pd.read_csv(xTestPath)
-    yTest = pd.read_csv(yTestPath)["Survived"]
+    if accuracy >= 0.80:
+        return "register_model"
 
-    # Being generating predictions and computing metrics.
-    yPred = model.predict(xTest)
-
-    accuracyValue = float(accuracy_score(yTest, yPred))
-    precisionValue = float(precision_score(yTest, yPred, zero_division=0))
-    recallValue = float(recall_score(yTest, yPred, zero_division=0))
-    f1Value = float(f1_score(yTest, yPred, zero_division=0))
-
-    print(f"Accuracy: {accuracyValue:.4f}")
-    print(f"Precision: {precisionValue:.4f}")
-    print(f"Recall: {recallValue:.4f}")
-    print(f"F1-score: {f1Value:.4f}")
-
-    mlflow.set_tracking_uri(mlflowTrackingUri)
-    with mlflow.start_run(run_id=runId):
-        # Being logging evaluation metrics to MLflow.
-        mlflow.log_metric("accuracy", accuracyValue)
-        mlflow.log_metric("precision", precisionValue)
-        mlflow.log_metric("recall", recallValue)
-        mlflow.log_metric("f1Score", f1Value)
-
-    ti.xcom_push(key="accuracyValue", value=accuracyValue)
-    ti.xcom_push(key="precisionValue", value=precisionValue)
-    ti.xcom_push(key="recallValue", value=recallValue)
-    ti.xcom_push(key="f1Value", value=f1Value)
-
-    return accuracyValue
+    return "reject_model"
 
 
-def decideBranch(**context):
+# -------------------------
+# Task 8 : Register Model
+# -------------------------
+
+def register_model(**context):
+
     ti = context["ti"]
-    accuracyValue = float(ti.xcom_pull(task_ids="modelEvaluation", key="accuracyValue"))
 
-    print(f"Branching on accuracy value: {accuracyValue:.4f}")
+    model_uri = "runs:/latest/model"
 
-    # Being selecting the next task based on accuracy threshold.
-    if accuracyValue >= 0.80:
-        return "registerModel"
+    mlflow.register_model(model_uri=model_uri, name=MODEL_NAME)
 
-    return "rejectModel"
+    print("Model successfully registered")
 
 
-def registerApprovedModel(**context):
+# -------------------------
+# Task 9 : Reject Model
+# -------------------------
+
+def reject_model(**context):
+
     ti = context["ti"]
-    runId = ti.xcom_pull(task_ids="modelTraining", key="runId")
-    accuracyValue = float(ti.xcom_pull(task_ids="modelEvaluation", key="accuracyValue"))
+    accuracy = ti.xcom_pull(task_ids="model_training", key="accuracy")
 
-    mlflow.set_tracking_uri(mlflowTrackingUri)
-    modelUri = f"runs:/{runId}/model"
-
-    # Being registering the approved model in MLflow Model Registry.
-    registrationResult = mlflow.register_model(model_uri=modelUri, name=registeredModelName)
-
-    with mlflow.start_run(run_id=runId):
-        mlflow.log_param("registrationStatus", "approved")
-        mlflow.log_param("registeredModelName", registeredModelName)
-        mlflow.log_param("registeredModelVersion", registrationResult.version)
-
-    print(
-        f"Model registered successfully. "
-        f"Name={registeredModelName}, Version={registrationResult.version}, Accuracy={accuracyValue:.4f}"
-    )
-
-    return f"Registered version: {registrationResult.version}"
+    print(f"Model rejected due to low accuracy: {accuracy}")
 
 
-def rejectLowAccuracyModel(**context):
-    ti = context["ti"]
-    runId = ti.xcom_pull(task_ids="modelTraining", key="runId")
-    accuracyValue = float(ti.xcom_pull(task_ids="modelEvaluation", key="accuracyValue"))
-
-    rejectionReason = f"Model accuracy is being below threshold. Accuracy={accuracyValue:.4f}, Threshold=0.8000"
-    print(rejectionReason)
-
-    mlflow.set_tracking_uri(mlflowTrackingUri)
-    with mlflow.start_run(run_id=runId):
-        # Being logging the rejection reason to MLflow.
-        mlflow.log_param("registrationStatus", "rejected")
-        mlflow.log_param("rejectionReason", rejectionReason)
-
-    return rejectionReason
-
+# -------------------------
+# DAG Definition
+# -------------------------
 
 with DAG(
-    dag_id="mlops_airflow_mlflow_pipeline",
-    description="End-to-end Titanic survival ML pipeline using Airflow and MLflow",
-    default_args=defaultArgs,
+    dag_id="titanic_mlops_pipeline",
     start_date=datetime(2026, 3, 10),
     schedule_interval=None,
     catchup=False,
-    tags=["mlops", "airflow", "mlflow", "titanic"],
+    default_args=default_args,
+    tags=["mlops", "airflow"],
 ) as dag:
-    dataIngestion = PythonOperator(
-        task_id="dataIngestion",
-        python_callable=ingestData,
+
+    data_ingestion = PythonOperator(
+        task_id="data_ingestion",
+        python_callable=load_dataset
     )
 
-    dataValidation = PythonOperator(
-        task_id="dataValidation",
-        python_callable=validateData,
-        retries=1,
-        retry_delay=timedelta(minutes=1),
+    data_validation = PythonOperator(
+        task_id="data_validation",
+        python_callable=check_dataset
     )
 
-    handleMissingValuesTask = PythonOperator(
-        task_id="handleMissingValues",
-        python_callable=handleMissingValues,
+    missing_value_handler = PythonOperator(
+        task_id="missing_value_handler",
+        python_callable=clean_missing_values
     )
 
-    featureEngineeringTask = PythonOperator(
-        task_id="featureEngineering",
-        python_callable=engineerFeatures,
+    feature_engineering = PythonOperator(
+        task_id="feature_engineering",
+        python_callable=create_features
     )
 
-    dataEncoding = PythonOperator(
-        task_id="dataEncoding",
-        python_callable=encodeData,
+    data_encoding = PythonOperator(
+        task_id="data_encoding",
+        python_callable=encode_features
     )
 
-    modelTraining = PythonOperator(
-        task_id="modelTraining",
-        python_callable=trainModel,
+    model_training = PythonOperator(
+        task_id="model_training",
+        python_callable=train_model
     )
 
-    modelEvaluation = PythonOperator(
-        task_id="modelEvaluation",
-        python_callable=evaluateModel,
+    branch = BranchPythonOperator(
+        task_id="model_decision",
+        python_callable=choose_branch
     )
 
-    branchingTask = BranchPythonOperator(
-        task_id="branchingTask",
-        python_callable=decideBranch,
+    register_model = PythonOperator(
+        task_id="register_model",
+        python_callable=register_model
     )
 
-    registerModel = PythonOperator(
-        task_id="registerModel",
-        python_callable=registerApprovedModel,
+    reject_model = PythonOperator(
+        task_id="reject_model",
+        python_callable=reject_model
     )
 
-    rejectModel = PythonOperator(
-        task_id="rejectModel",
-        python_callable=rejectLowAccuracyModel,
-    )
-
-    dataIngestion >> dataValidation
-    dataValidation >> [handleMissingValuesTask, featureEngineeringTask]
-    [handleMissingValuesTask, featureEngineeringTask] >> dataEncoding
-    dataEncoding >> modelTraining >> modelEvaluation >> branchingTask
-    branchingTask >> [registerModel, rejectModel]
+    data_ingestion >> data_validation
+    data_validation >> [missing_value_handler, feature_engineering]
+    [missing_value_handler, feature_engineering] >> data_encoding
+    data_encoding >> model_training >> branch
+    branch >> [register_model, reject_model]
